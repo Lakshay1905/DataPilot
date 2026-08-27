@@ -1,0 +1,33 @@
+# ============================================================
+# DataPilot — dependencies
+# Installed & verified in Phase 1: everything up to "Phase 2+" marker.
+# Packages below the marker are declared now for reproducibility but
+# are only required starting in the phase noted; install them when
+# that phase's code is added.
+# ============================================================
+
+# --- Core / DB (Phase 1) ---
+psycopg2-binary==2.9.12
+SQLAlchemy==2.0.52
+python-dotenv==1.2.2
+pandas==3.0.2
+numpy==2.4.4
+
+# --- Testing (Phase 1) ---
+pytest==9.1.1
+pytest-mock==3.15.1
+
+# --- AI layer (Phase 2+) ---
+anthropic>=0.40.0
+
+# --- Analytics (Phase 3+) ---
+scipy>=1.13
+scikit-learn>=1.5
+
+# --- Visualization / UI (Phase 4+) ---
+streamlit>=1.38
+plotly>=5.24
+
+# --- Backend API (optional, if FastAPI layer is added) ---
+fastapi>=0.115
+uvicorn>=0.30
