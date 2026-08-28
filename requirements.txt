@@ -1,9 +1,8 @@
 # ============================================================
 # DataPilot — dependencies
-# Installed & verified in Phase 1: everything up to "Phase 2+" marker.
-# Packages below the marker are declared now for reproducibility but
-# are only required starting in the phase noted; install them when
-# that phase's code is added.
+# Installed & verified through Phase 2. Packages below the marker are
+# declared now for reproducibility but are only required starting in
+# the phase noted; install them when that phase's code is added.
 # ============================================================
 
 # --- Core / DB (Phase 1) ---
@@ -18,7 +17,13 @@ pytest==9.1.1
 pytest-mock==3.15.1
 
 # --- AI layer (Phase 2+) ---
-anthropic>=0.40.0
+# Only the SDK matching your LLM_PROVIDER in .env is actually required at
+# runtime, but all three are listed so switching providers never requires
+# a new pip install.
+anthropic==1.1.0
+google-genai==2.20.0
+openai>=1.50
+sqlparse==0.6.0
 
 # --- Analytics (Phase 3+) ---
 scipy>=1.13

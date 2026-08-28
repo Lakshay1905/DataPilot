@@ -14,10 +14,11 @@ Query Execution → Result Validation → Statistical Analysis →
 Visualization → Insight Generation → Answer
 ```
 
-> **Status: Phase 1 of 5 complete.** This phase builds the data foundation
-> (database, schema, metadata layer, data-quality pipeline). Phases 2–5
-> (AI query engine, analytics/insight engine, Streamlit app, and
-> finalization/deployment) are not yet implemented — see [Roadmap](#roadmap).
+> **Status: Phase 2 of 5 complete.** Phase 1 built the data foundation;
+> Phase 2 adds the AI query engine (NL understanding → schema retrieval →
+> SQL generation → validation → execution → error-driven retry → result
+> validation → conversational follow-ups). Phases 3–5 (analytics/insight
+> engine, Streamlit app, finalization/deployment) are not yet implemented.
 
 ---
 
@@ -97,26 +98,105 @@ for customers/orders in the US. This is exactly the kind of caveat Phase
 comparisons exclude ~61% of orders with no ship_region on file"*) rather
 than silently producing misleading regional breakdowns.
 
+## AI Query Engine (Phase 2)
+
+Turns a natural-language question into validated, executed SQL and a
+result — the pipeline from spec section 8:
+
+```
+Question
+  → Query Understanding      (ai/planner/query_understanding.py — LLM)
+  → Schema Retrieval          (ai/schema/metadata_retrieval.py — deterministic keyword scoring)
+  → SQL Generation              (ai/sql/sql_generator.py — LLM)
+  → SQL Validation                (ai/validation/sql_validator.py — deterministic)
+  → Execution                       (database/queries/executor.py — read-only role)
+  → [on failure: SQL Correction → retry, bounded by SQL_MAX_RETRIES]
+  → Result Validation                 (ai/validation/result_validator.py — deterministic)
+```
+
+All orchestrated by `ai/query_engine.py::answer_question()`.
+
+### Design choices worth calling out
+
+- **LLM calls are isolated behind an abstract `LLMClient`** (`ai/llm_client.py`).
+  Every AI module depends on that interface, never on the `anthropic` SDK
+  directly — swapping providers means adding one subclass, not touching
+  the pipeline. `get_llm_client()` reads `LLM_PROVIDER` from `.env` and
+  returns a `NullLLMClient` (fails loudly and clearly on first use) if
+  nothing is configured, so the rest of the app can still start up.
+- **Schema retrieval is deliberately NOT an LLM call.** It's cheap
+  deterministic keyword scoring against the business metadata layer —
+  fast, free, and it keeps the SQL-generation prompt small and focused
+  instead of dumping the whole database schema every time.
+- **SQL validation has zero LLM dependency.** It's pure, fully
+  unit-testable logic (single-statement enforcement via `sqlparse`,
+  forbidden-keyword scanning, unknown-table rejection with CTE-alias
+  awareness, automatic `LIMIT` injection) that can't be talked out of
+  rejecting something by clever prompting. It's a second, independent
+  safety layer on top of the read-only DB role from Phase 1.
+- **Retry is bounded and error-driven**, not a blind re-ask: a failed
+  attempt (validation OR execution) feeds its specific error message
+  back into a correction prompt (`ai/sql/sql_generator.py::correct_sql`).
+  Capped by `SQL_MAX_RETRIES` (default 2 → 3 total attempts).
+- **Conversation context is structured, not raw chat history**
+  (`ai/planner/conversation_context.py`) — a bounded FIFO of
+  `(question, sql, tables_used, result_summary)` tuples, rendered as a
+  compact text block for follow-up prompts.
+
+### Testing strategy (important — read this if the numbers below surprise you)
+
+Real LLM inference quality can't be unit-tested deterministically without
+burning API calls against non-deterministic output. So the 95 tests in
+`tests/` split responsibility deliberately:
+
+- **Deterministic components** (validation, schema retrieval, result
+  checks, conversation context) are tested directly against real inputs/outputs.
+- **LLM-dependent components** (query understanding, SQL generation,
+  correction, and the full orchestrator) are tested with a scripted
+  `tests/fakes.py::FakeLLMClient` that returns exact, controlled responses
+  — this proves prompt construction, JSON parsing, the retry loop, and
+  every safety layer work correctly together, running against the REAL
+  Postgres database. What it can't prove is real model output quality.
+- **`scripts/smoke_test_llm.py`** is the complement: it makes real calls
+  to your configured provider so you can confirm actual NL→SQL quality.
+  Not part of the automated suite (costs real API credits). The
+  `AnthropicLLMClient` itself was verified to reach the real Anthropic API
+  end-to-end (confirmed via a live 401-on-invalid-key round trip) — you
+  just need a valid key to see real answers.
+
+Run it after adding your key to `.env`:
+
+```bash
+python scripts/smoke_test_llm.py
+# or a specific question:
+python scripts/smoke_test_llm.py "Which employees have the highest sales?"
+```
+
 ## Project structure
 
 ```
 DataPilot/
 ├── app/                    # Streamlit UI (Phase 4)
 ├── ai/
-│   ├── schema/              # ✅ business metadata + extractor (Phase 1)
-│   ├── planner/ sql/ validation/ insights/   # Phase 2–3
+│   ├── llm_client.py         # ✅ provider-agnostic LLM abstraction (Phase 2)
+│   ├── query_engine.py         # ✅ pipeline orchestrator (Phase 2)
+│   ├── schema/                   # ✅ business metadata, extractor, retrieval (Phase 1-2)
+│   ├── planner/                    # ✅ query understanding + conversation context (Phase 2)
+│   ├── sql/                          # ✅ SQL generation + correction (Phase 2)
+│   ├── validation/                     # ✅ SQL + result validation (Phase 2)
+│   ├── insights/                         # Phase 3
 ├── analytics/               # statistics/trends/visualization (Phase 3)
 ├── database/
 │   ├── connection/           # ✅ engine.py — app + read-only engines
-│   ├── queries/               # ✅ executor.py — safe, capped query execution
-│   └── schema/                 # ✅ indexes, views, readonly-role SQL
+│   ├── queries/                # ✅ executor.py — safe, capped query execution
+│   └── schema/                   # ✅ indexes, views, readonly-role SQL
 ├── data/
 │   ├── raw/                    # fetched at setup time, gitignored
-│   └── processed/               # generated metadata + data-quality JSON, gitignored
+│   └── processed/                 # generated metadata + data-quality JSON, gitignored
 ├── pipelines/                # ✅ data_quality_checks.py, run_phase1_pipeline.py
-├── tests/                    # ✅ 27 tests, all passing
+├── tests/                    # ✅ 95 tests, all passing
 ├── config/                   # ✅ settings.py, logging_config.py
-├── scripts/                  # ✅ setup_db.sh — reproducible one-shot setup
+├── scripts/                  # ✅ setup_db.sh, smoke_test_llm.py
 ├── .env.example
 ├── requirements.txt
 └── README.md
@@ -155,16 +235,19 @@ python -m pipelines.run_phase1_pipeline
 
 # 6. Run tests
 pytest -v
+
+# 7. (Optional, requires a real LLM API key) Try the AI query engine live:
+#    add ANTHROPIC_API_KEY=sk-ant-... to .env, then:
+python scripts/smoke_test_llm.py
 ```
 
-Expected result: `27 passed`, and two new files under `data/processed/`:
+Expected result: `95 passed`, and two new files under `data/processed/`:
 `schema_metadata.json` and `data_quality_report.json`.
 
 ## Roadmap
 
-- **Phase 1 — Data Foundation** ✅ *(this README)*
-- **Phase 2 — AI Query Engine:** NL understanding, schema retrieval, SQL
-  generation/validation, execution with retry-on-error, conversational context
+- **Phase 1 — Data Foundation** ✅
+- **Phase 2 — AI Query Engine** ✅ *(this README)*
 - **Phase 3 — Analytics & Insight Engine:** trend/growth/correlation
   analysis, multi-step questions, automatic chart selection, insight generation
 - **Phase 4 — Application:** Streamlit UI (Ask Data / Explore Data / Query

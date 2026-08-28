@@ -35,6 +35,7 @@ class DBConfig:
 
     statement_timeout_ms: int = _int("DB_STATEMENT_TIMEOUT_MS", 10_000)
     max_rows_returned: int = _int("DB_MAX_ROWS_RETURNED", 5_000)
+    default_query_limit: int = _int("DB_DEFAULT_QUERY_LIMIT", 1_000)
 
     def dsn(self, readonly: bool = True) -> str:
         user = self.readonly_user if readonly else self.app_user
@@ -46,11 +47,17 @@ class DBConfig:
 class LLMConfig:
     provider: str = os.getenv("LLM_PROVIDER", "anthropic")
     anthropic_api_key: str = os.getenv("ANTHROPIC_API_KEY", "")
+    anthropic_model: str = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5-20250929")
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
+    openai_model: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
+    gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    max_tokens: int = _int("LLM_MAX_TOKENS", 1500)
+    temperature: float = float(os.getenv("LLM_TEMPERATURE", "0"))
 
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
+SQL_MAX_RETRIES = _int("SQL_MAX_RETRIES", 2)
 
 DB = DBConfig()
 LLM = LLMConfig()
