@@ -11,6 +11,7 @@ import pandas as pd
 import streamlit as st
 
 from app.ui.theme import configure_page
+from app.components.errors import friendly_errors
 from config.settings import DATA_QUALITY_REPORT_PATH
 from pipelines.data_quality_checks import save_report
 
@@ -19,12 +20,14 @@ st.title("✅ Data Quality")
 
 if st.button("🔄 Recompute report"):
     with st.spinner("Running data quality checks..."):
-        save_report()
+        with friendly_errors("recomputing the data quality report"):
+            save_report()
     st.rerun()
 
 if not DATA_QUALITY_REPORT_PATH.exists():
     with st.spinner("No cached report found — computing now..."):
-        save_report()
+        with friendly_errors("computing the data quality report"):
+            save_report()
 
 with open(DATA_QUALITY_REPORT_PATH) as f:
     report = json.load(f)

@@ -13,8 +13,8 @@ import pandas as pd
 import streamlit as st
 
 from app.ui.theme import configure_page
-from app.components.state import get_history
-from ai.schema.metadata_extractor import load_metadata
+from app.components.state import get_history, get_metadata_cached
+from app.components.errors import friendly_errors
 from database.connection.engine import check_connectivity
 
 configure_page("Overview")
@@ -25,8 +25,11 @@ st.caption(
     "get a validated, grounded answer with a chart and explained insights."
 )
 
-status = check_connectivity()
-metadata = load_metadata()
+with friendly_errors("checking the database connection"):
+    status = check_connectivity()
+
+with friendly_errors("loading the database schema"):
+    metadata = get_metadata_cached()
 
 col1, col2, col3 = st.columns(3)
 with col1:

@@ -14,15 +14,62 @@ Query Execution → Result Validation → Statistical Analysis →
 Visualization → Insight Generation → Answer
 ```
 
-> **Status: Phase 4 of 5 complete.** Phase 1 built the data foundation;
-> Phase 2 added the AI query engine; Phase 3 added the analytics & insight
-> engine; Phase 4 adds the Streamlit application (Overview, Ask Data,
-> Explore Data, Query History, Data Quality, AI/Query Details). Phase 5
-> (final testing, Docker, deployment docs) is not yet implemented.
+> **Status: Phase 5 of 5 complete.** All five phases are implemented,
+> tested, and documented: data foundation, AI query engine, analytics &
+> insight engine, the Streamlit application, and finalization (error
+> handling, performance, security review, Docker, deployment docs).
+> DataPilot is feature-complete for its intended scope.
 
 ---
 
-## Dataset
+## Architecture
+
+```mermaid
+flowchart TD
+    U["User<br/>(Streamlit browser)"] --> APP["Streamlit App<br/>(app/)"]
+
+    subgraph AI["AI layer (ai/)"]
+        LLM["llm_client.py<br/>Anthropic / Gemini / OpenAI"]
+        QU["query_understanding.py"]
+        SR["metadata_retrieval.py<br/>(deterministic, no LLM)"]
+        SG["sql_generator.py"]
+        VAL["sql_validator.py<br/>(deterministic, no LLM)"]
+        INS["insight_generator.py"]
+    end
+
+    subgraph ANALYTICS["Analytics layer (analytics/)"]
+        QE["query_engine.py<br/>orchestrator"]
+        STAT["statistics/ + trends/"]
+        CHART["visualization/<br/>chart_selector + chart_builder"]
+        AE["analysis_engine.py<br/>top-level orchestrator"]
+    end
+
+    subgraph DB["Database layer"]
+        RO[("datapilot_readonly role<br/>SELECT-only, enforced by Postgres")]
+        OWNER[("datapilot_app role<br/>owner — setup/pipelines only")]
+        PG[("PostgreSQL 16<br/>Northwind + views")]
+    end
+
+    APP --> AE
+    AE --> QU --> LLM
+    AE --> SR
+    QE --> SG --> LLM
+    QE --> VAL
+    VAL -->|validated SQL| RO --> PG
+    AE --> STAT
+    AE --> CHART
+    AE --> INS --> LLM
+    OWNER -->|setup, metadata extraction,<br/>data quality checks| PG
+```
+
+**Two safety layers, independent of each other:** the `datapilot_readonly`
+role physically cannot execute writes (enforced by PostgreSQL grants —
+verified by test, see `tests/test_db_connection.py`), and `sql_validator.py`
+rejects unsafe SQL *before* it ever reaches the database, with zero
+dependency on the LLM behaving. Either one failing doesn't compromise the
+other.
+
+
 
 DataPilot Phase 1 uses **Northwind**, a classic relational business/trading
 dataset: customers, orders, order line items, products, categories,
@@ -62,6 +109,56 @@ PostgreSQL 16. Beyond the stock Northwind schema, Phase 1 adds:
   - `datapilot_readonly` — `SELECT`-only, used for every AI-generated
     query in later phases. Verified by test to actually reject
     `INSERT`/`UPDATE`/`DELETE`/`DROP`, with a 10s statement timeout.
+
+### Schema (core tables + the analytical views layered on top)
+
+```mermaid
+erDiagram
+    CUSTOMERS ||--o{ ORDERS : places
+    EMPLOYEES ||--o{ ORDERS : handles
+    SHIPPERS  ||--o{ ORDERS : ships
+    ORDERS    ||--|{ ORDER_DETAILS : contains
+    PRODUCTS  ||--o{ ORDER_DETAILS : "sold as"
+    CATEGORIES ||--o{ PRODUCTS : classifies
+    SUPPLIERS ||--o{ PRODUCTS : supplies
+    EMPLOYEES ||--o{ EMPLOYEE_TERRITORIES : covers
+    TERRITORIES ||--o{ EMPLOYEE_TERRITORIES : "covered by"
+    REGION    ||--o{ TERRITORIES : contains
+
+    CUSTOMERS {
+        string customer_id PK
+        string company_name
+        string country
+        string region
+    }
+    ORDERS {
+        int order_id PK
+        string customer_id FK
+        int employee_id FK
+        int ship_via FK
+        date order_date
+        date shipped_date
+    }
+    ORDER_DETAILS {
+        int order_id FK
+        int product_id FK
+        numeric unit_price
+        int quantity
+        numeric discount
+    }
+    PRODUCTS {
+        int product_id PK
+        string product_name
+        int category_id FK
+        int supplier_id FK
+        numeric unit_price
+    }
+```
+
+`v_order_line_items` / `v_order_summary` / `v_monthly_revenue` (Phase 1's
+analytical views, `database/schema/03_views.sql`) sit on top of this
+schema and are what SQL generation targets for almost all questions —
+see [Metadata layer](#metadata-layer) below for why.
 
 ## Metadata layer
 
@@ -323,16 +420,123 @@ DataPilot/
 │   ├── raw/                    # fetched at setup time, gitignored
 │   └── processed/                 # generated metadata + data-quality JSON, gitignored
 ├── pipelines/                # ✅ data_quality_checks.py, run_phase1_pipeline.py
-├── tests/                    # ✅ 190 tests, all passing
+├── tests/                    # ✅ 194 tests, all passing
 ├── config/                   # ✅ settings.py, logging_config.py
 ├── scripts/                  # ✅ setup_db.sh, smoke_test_llm.py
+├── docker/                   # ✅ postgres.Dockerfile, readonly-role init script (Phase 5)
+├── Dockerfile                # ✅ app image (Phase 5)
+├── docker-compose.yml        # ✅ db + app orchestration (Phase 5)
+├── .dockerignore
 ├── .env.example
 ├── requirements.txt
 └── README.md
 ```
 
 
+## Sample analytical questions
+
+Things to try on the Ask Data page (all verified against the real
+dataset while building Phase 3):
+
+- "What were the top 5 products by revenue?"
+- "Which category had the highest revenue?"
+- "What is the average order value?"
+- "Show me the monthly revenue trend"
+- "Which employees have the highest sales?"
+- "What is revenue by customer country?" *(triggers a data-quality
+  caveat — country is populated, but `region` is mostly null for
+  non-US customers)*
+- "Which regions had declining revenue, and which categories drove it?"
+  *(multi-step: decomposes into sub-questions automatically)*
+- Follow-ups work conversationally: ask the above, then "Compare that
+  with the previous quarter" or "Break that down by category."
+
+## Security
+
+- **No secrets in code or git.** All credentials come from environment
+  variables (`.env`, gitignored; `.env.example` ships with blanks).
+  `.dockerignore` explicitly excludes `.env` from the image — the
+  containerized app reads config from real container env vars set in
+  `docker-compose.yml`, never from a baked-in file.
+- **Read-only enforcement is physical, not just conventional.** The
+  `datapilot_readonly` Postgres role cannot execute
+  `INSERT`/`UPDATE`/`DELETE`/`DROP`/etc. regardless of what SQL reaches
+  it — verified by test (`tests/test_db_connection.py`), not just
+  assumed.
+- **A second, independent layer** (`ai/validation/sql_validator.py`)
+  rejects unsafe SQL before execution: single-statement enforcement,
+  forbidden-keyword scanning, unknown-table rejection. Zero LLM
+  dependency, so it can't be prompted around.
+- **Query limits enforced twice:** a Postgres-level `statement_timeout`
+  (10s default) set on every connection, and an app-level row cap with
+  automatic `LIMIT` injection plus truncation flagged in the response.
+- **Errors are sanitized before reaching the user.** Streamlit's default
+  behavior of showing a full traceback on an uncaught exception is
+  overridden by `app/components/errors.py::friendly_errors` on every
+  DB-dependent page — the real exception is logged for the operator, the
+  user sees a short, non-technical message.
+- **The Explore Data page's only free-form-looking SQL interpolation**
+  (`SELECT * FROM {table_name}`) uses a `table_name` sourced exclusively
+  from a `st.selectbox` populated from the known schema object list —
+  never from free text — so it isn't user-controlled input.
+
+## Known limitations
+
+- **The dataset is historical** (1996–1998, fixed). SQL generation is
+  instructed to anchor relative time phrases ("last quarter") to the
+  data's own max date, not the real calendar date — but this is a
+  deliberate demo-dataset constraint, not something a production
+  deployment against live data would need.
+- **Query History and Ask Data's conversation are session-scoped**
+  (`st.session_state`), not persisted to a database — they reset on
+  browser refresh / server restart. A real multi-user deployment would
+  want these in a table.
+- **No authentication/authorization layer.** DataPilot assumes a single
+  trusted user per session; adding login would be a natural next step
+  before any multi-tenant deployment.
+- **LLM output quality depends on your chosen provider/model.** The
+  automated test suite verifies the *pipeline* (validation, retry,
+  execution, safety) deterministically via a scripted fake client —
+  actual natural-language-to-SQL quality should be spot-checked with
+  `scripts/smoke_test_llm.py` against your real provider.
+
+## Docker
+
+```bash
+cp .env.example .env
+# edit .env: set LLM_PROVIDER and the matching *_API_KEY
+
+docker compose up --build
+# first build fetches Northwind + builds both images; subsequent
+# `docker compose up` reuses the persisted volumes (no rebuild needed
+# unless you change code/dependencies)
+```
+
+Then open **http://localhost:8501**.
+
+- The `db` service exposes Postgres on **host port 5433** (not 5432) —
+  chosen specifically to avoid colliding with a Postgres you might
+  already be running natively or via another project's container. Only
+  matters if you connect to the DB directly from your host (e.g.
+  `psql -h localhost -p 5433 ...`); the `app` container always reaches
+  it internally at `db:5432` regardless.
+- Data persists in two named Docker volumes (`datapilot_pgdata`,
+  `datapilot_processed_data`) across `docker compose down` / `up`. Use
+  `docker compose down -v` to wipe everything and start fresh.
+- To rebuild from scratch: `docker compose down -v && docker compose up --build`.
+
+> **Note:** the Docker setup was built and reviewed carefully (Dockerfile
+> and docker-compose.yml syntax validated, and it reuses the exact same
+> SQL scripts already verified working in the native `scripts/setup_db.sh`
+> path), but this sandbox has no Docker daemon available to run an actual
+> end-to-end build. Please verify `docker compose up --build` on your
+> machine and let me know if anything needs adjusting.
+
 ## Setup
+
+Two ways to run DataPilot: **native** (Python + a locally installed
+Postgres) or **Docker** (see [Docker](#docker) above — simplest if you
+already have Docker installed). Native instructions below.
 
 Requirements: Linux/macOS with `sudo`/root, Python 3.10+, internet access
 to GitHub (to fetch the dataset) and the Ubuntu package mirrors (to
@@ -359,9 +563,10 @@ cp .env.example .env
 chmod +x scripts/setup_db.sh
 sudo ./scripts/setup_db.sh
 #   To wipe and reload from scratch: RESET_DB=1 sudo ./scripts/setup_db.sh
-#   (If port 5432 is already in use by another local Postgres/Docker
-#   instance, run your own Postgres on a different port and set DB_PORT
-#   in .env to match before running this script.)
+#   If port 5432 is already in use by another local Postgres/Docker
+#   instance (a real conflict hit while building this project — see
+#   Known limitations), run Postgres on a different port instead and
+#   set DB_PORT in .env to match before running this script.
 
 # 5. Run the Phase 1 pipeline (connectivity check → metadata extraction
 #    → data quality report)
@@ -378,7 +583,7 @@ python scripts/smoke_test_llm.py
 streamlit run app/Home.py
 ```
 
-Expected result: `190 passed`, and two new files under `data/processed/`:
+Expected result: `194 passed`, and two new files under `data/processed/`:
 `schema_metadata.json` and `data_quality_report.json`. Step 8 opens the
 app at http://localhost:8501 — start on Ask Data and try one of the
 quick-start questions from the Overview page.
@@ -388,6 +593,8 @@ quick-start questions from the Overview page.
 - **Phase 1 — Data Foundation** ✅
 - **Phase 2 — AI Query Engine** ✅
 - **Phase 3 — Analytics & Insight Engine** ✅
-- **Phase 4 — Application** ✅ *(this README)*
-- **Phase 5 — Finalization:** full test suite, Docker, deployment docs,
-  architecture diagrams
+- **Phase 4 — Application** ✅
+- **Phase 5 — Finalization** ✅ *(this README)* — error handling
+  (`app/components/errors.py`), performance (`st.cache_data` on schema
+  metadata), security review, Docker + docker-compose, architecture/
+  database diagrams, sample questions, known limitations, 194 passing tests

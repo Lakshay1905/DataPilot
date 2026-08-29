@@ -36,11 +36,17 @@ class DBConfig:
     statement_timeout_ms: int = _int("DB_STATEMENT_TIMEOUT_MS", 10_000)
     max_rows_returned: int = _int("DB_MAX_ROWS_RETURNED", 5_000)
     default_query_limit: int = _int("DB_DEFAULT_QUERY_LIMIT", 1_000)
+    # "prefer" works for both a local/Docker Postgres with no SSL configured
+    # (falls back to plaintext) AND hosted providers that require it (Neon,
+    # Supabase, RDS, etc. all negotiate SSL under "prefer") — but hosted
+    # providers are safest with "require" set explicitly so a
+    # misconfigured network path can't silently downgrade to plaintext.
+    sslmode: str = os.getenv("DB_SSLMODE", "prefer")
 
     def dsn(self, readonly: bool = True) -> str:
         user = self.readonly_user if readonly else self.app_user
         pwd = self.readonly_password if readonly else self.app_password
-        return f"postgresql+psycopg2://{user}:{pwd}@{self.host}:{self.port}/{self.name}"
+        return f"postgresql+psycopg2://{user}:{pwd}@{self.host}:{self.port}/{self.name}?sslmode={self.sslmode}"
 
 
 @dataclass(frozen=True)

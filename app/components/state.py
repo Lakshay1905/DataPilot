@@ -54,3 +54,17 @@ def add_to_history(question: str, response) -> None:
         "question": question,
         "response": response,
     })
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_metadata_cached() -> dict:
+    """Cached wrapper around ai.schema.metadata_extractor.load_metadata().
+
+    The schema barely ever changes during a session, but Streamlit reruns
+    the whole script on every widget interaction — without caching, every
+    click on every page would re-read (and, on a cold cache, re-extract)
+    the schema. 5-minute TTL keeps it fresh if someone re-runs the setup
+    pipeline while the app is open.
+    """
+    from ai.schema.metadata_extractor import load_metadata
+    return load_metadata()

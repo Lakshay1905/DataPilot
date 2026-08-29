@@ -10,14 +10,16 @@ import pandas as pd
 import streamlit as st
 
 from app.ui.theme import configure_page
-from ai.schema.metadata_extractor import load_metadata
+from app.components.state import get_metadata_cached
+from app.components.errors import friendly_errors
 from database.queries.executor import run_readonly_query
 from analytics.statistics.descriptive import describe_column
 
 configure_page("Explore Data")
 st.title("🔍 Explore Data")
 
-metadata = load_metadata()
+with friendly_errors("loading the database schema"):
+    metadata = get_metadata_cached()
 objects = metadata["objects"]
 
 table_name = st.selectbox("Table or view", sorted(objects.keys()))

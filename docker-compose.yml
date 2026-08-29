@@ -1,0 +1,75 @@
+# ============================================================
+# DataPilot :: Docker Compose
+#
+# Usage:
+#   cp .env.example .env   # fill in your LLM_PROVIDER + API key
+#   docker compose up --build
+#   open http://localhost:8501
+#
+# The db service exposes 5433 on the HOST (not 5432) specifically to
+# avoid colliding with any Postgres you already run locally or via
+# another project's container — a real conflict encountered while
+# building this project. Inside the Docker network, the app always
+# reaches the db at db:5432 regardless of the host port mapping.
+# ============================================================
+services:
+  db:
+    build:
+      context: .
+      dockerfile: docker/postgres.Dockerfile
+    environment:
+      POSTGRES_USER: datapilot_app
+      POSTGRES_PASSWORD: ${DB_APP_PASSWORD:-datapilot_app_pw}
+      POSTGRES_DB: datapilot
+      DB_READONLY_PASSWORD: ${DB_READONLY_PASSWORD:-datapilot_ro_pw}
+    ports:
+      - "5433:5432"
+    volumes:
+      - datapilot_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U datapilot_app -d datapilot"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: datapilot
+      DB_APP_USER: datapilot_app
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:-datapilot_app_pw}
+      DB_READONLY_USER: datapilot_readonly
+      DB_READONLY_PASSWORD: ${DB_READONLY_PASSWORD:-datapilot_ro_pw}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-10000}
+      DB_MAX_ROWS_RETURNED: ${DB_MAX_ROWS_RETURNED:-5000}
+      DB_DEFAULT_QUERY_LIMIT: ${DB_DEFAULT_QUERY_LIMIT:-1000}
+      SQL_MAX_RETRIES: ${SQL_MAX_RETRIES:-2}
+      LLM_PROVIDER: ${LLM_PROVIDER:-anthropic}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-4-5-20250929}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-1500}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8501:8501"
+    volumes:
+      # Generated schema/data-quality JSON persists across container
+      # restarts instead of being regenerated every time.
+      - datapilot_processed_data:/app/data/processed
+    restart: unless-stopped
+
+volumes:
+  datapilot_pgdata:
+  datapilot_processed_data:

@@ -1,0 +1,24 @@
+# Never bake local secrets into the image — the app reads config from
+# real container environment variables (set in docker-compose.yml),
+# not from a .env file inside the image.
+.env
+
+.git
+.gitignore
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+data/raw/*.sql
+data/raw/*.csv
+data/processed/*.json
+
+.DS_Store
+.idea/
+.vscode/
+
+*.tar.gz
+*.zip
