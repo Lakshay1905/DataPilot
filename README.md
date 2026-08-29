@@ -14,13 +14,62 @@ Query Execution → Result Validation → Statistical Analysis →
 Visualization → Insight Generation → Answer
 ```
 
-> **Status: Phase 5 of 5 complete.** All five phases are implemented,
-> tested, and documented: data foundation, AI query engine, analytics &
-> insight engine, the Streamlit application, and finalization (error
-> handling, performance, security review, Docker, deployment docs).
-> DataPilot is feature-complete for its intended scope.
+**🔗 Live demo:** [datapilot-project.streamlit.app](https://datapilot-project.streamlit.app/)
 
 ---
+
+## What it is
+
+DataPilot is **not** "a chatbot that generates SQL." It's an AI data
+analyst: it understands a question, retrieves only the relevant schema,
+generates and validates SQL, executes it read-only, runs real statistical
+analysis on the result, picks a chart that actually fits the data's
+shape, and writes insights that are only allowed to reference numbers a
+Python computation already produced — the LLM cannot invent a metric,
+because the numbers it's allowed to talk about are handed to it as a
+fixed list, not left to its imagination.
+
+It's built for business analysts, data analysts, PMs, and data teams who
+want answers from a database without writing SQL every time, while
+keeping every answer inspectable: the generated SQL, the tables
+considered, every retry attempt, and the exact facts behind an insight
+are all one click away.
+
+## Key features
+
+- **Natural-language Q&A** grounded in a real Postgres database — not a
+  toy in-memory dataset.
+- **Two independent safety layers**: a Postgres role that is physically
+  incapable of writing (`INSERT`/`UPDATE`/`DELETE`/`DROP` all rejected at
+  the database level, not just in application code), plus a deterministic
+  SQL validator with zero LLM dependency that rejects unsafe SQL before
+  it's ever executed.
+- **Error-driven, bounded retry** — a failed SQL attempt (validation or
+  execution) feeds its specific error back into a correction prompt,
+  capped at a configurable retry limit.
+- **Real statistics, not vibes**: descriptive stats, ranking with exact
+  percentage contribution, trend direction via linear regression,
+  period-over-period and year-over-year change, correlation — all pure
+  pandas/numpy, independently testable.
+- **Automatic chart selection** based on the shape of the result (time
+  series → line, ranking → horizontal bar, distribution → histogram,
+  relationship → scatter, single value → KPI card) — never decorative.
+- **Grounded insight generation**: every number an insight bullet can
+  mention was computed first by deterministic code and handed to the LLM
+  as a fixed FACTS list it may narrate but not alter.
+- **Data-quality-aware answers** — the app cross-references a live data
+  quality report and automatically attaches caveats like _"ship_region is
+  missing for 61% of rows — this breakdown may under-represent affected
+  orders"_ instead of silently producing a misleading chart.
+- **Multi-step question decomposition** for questions that need more than
+  one query (_"which regions declined, and which categories drove it?"_).
+- **Conversational follow-ups** with structured (not raw-history) context.
+- **Full transparency** — every answer can be traced back through its
+  extracted intent, the SQL it ran, every generation/retry attempt, and
+  the exact facts given to the insight generator.
+- **Provider-agnostic LLM layer** — Anthropic, Gemini, or OpenAI, switched
+  via one `.env` variable, no code changes.
+- **211 automated tests**, a working Streamlit app, and a Docker deployment.
 
 ## Architecture
 
@@ -65,39 +114,97 @@ flowchart TD
 **Two safety layers, independent of each other:** the `datapilot_readonly`
 role physically cannot execute writes (enforced by PostgreSQL grants —
 verified by test, see `tests/test_db_connection.py`), and `sql_validator.py`
-rejects unsafe SQL *before* it ever reaches the database, with zero
+rejects unsafe SQL _before_ it ever reaches the database, with zero
 dependency on the LLM behaving. Either one failing doesn't compromise the
 other.
 
+### The pipeline, end to end
 
+```
+Question
+  → Query Understanding   (ai/planner/query_understanding.py — LLM)
+  → Schema Retrieval        (ai/schema/metadata_retrieval.py — deterministic keyword scoring)
+  → SQL Generation             (ai/sql/sql_generator.py — LLM)
+  → SQL Validation                (ai/validation/sql_validator.py — deterministic)
+  → Execution                        (database/queries/executor.py — read-only role)
+  → [on failure: SQL Correction → retry, bounded]
+  → Result Validation                  (ai/validation/result_validator.py — deterministic)
+  → (multi-step decomposition when needed: ai/planner/multi_step.py)
+  → Statistical/Trend Processing         (analytics/statistics, analytics/trends)
+  → Chart Selection                        (analytics/visualization/)
+  → Data-Quality-Aware Caveats               (ai/insights/data_quality_notes.py)
+  → Insight Generation, grounded in the above  (ai/insights/insight_generator.py)
+```
 
-DataPilot Phase 1 uses **Northwind**, a classic relational business/trading
-dataset: customers, orders, order line items, products, categories,
-employees, suppliers, shippers, and sales regions/territories. It's a real
-schema with real foreign-key-enforced relational integrity — a legitimate
-stand-in for "a company's transactional database" without fabricating any
-data.
+Orchestrated end-to-end by `analytics/analysis_engine.py::analyze_question()`
+(which itself wraps `ai/query_engine.py::answer_question()` for the
+single-query core).
+
+### Design choices worth knowing about
+
+- **LLM calls are isolated behind an abstract `LLMClient`** (`ai/llm_client.py`).
+  Every AI module depends on that interface, never on a provider SDK
+  directly — swapping providers means adding one subclass, not touching
+  the pipeline. `get_llm_client()` reads `LLM_PROVIDER` from `.env` and
+  returns a `NullLLMClient` (fails loudly and clearly on first use) if
+  nothing is configured, so the rest of the app can still start up.
+  Transient provider failures (rate limits, 5xx, timeouts) are retried
+  automatically with short exponential backoff; non-transient failures
+  (bad auth, malformed request) fail immediately instead of wasting time.
+- **Schema retrieval is deliberately NOT an LLM call.** It's cheap
+  deterministic keyword scoring against a hand-curated business metadata
+  layer — fast, free, and it keeps the SQL-generation prompt small and
+  focused instead of dumping the whole database schema every time.
+- **SQL validation has zero LLM dependency.** Pure, fully unit-testable
+  logic (single-statement enforcement via `sqlparse`, forbidden-keyword
+  scanning, unknown-table rejection with CTE-alias awareness, automatic
+  `LIMIT` injection) that can't be talked out of rejecting something by
+  clever prompting.
+- **Retry is bounded and error-driven**, not a blind re-ask: a failed
+  attempt (validation OR execution) feeds its specific error message back
+  into a correction prompt. Capped by `SQL_MAX_RETRIES` (default 2 → 3
+  total attempts).
+- **Conversation context is structured, not raw chat history**
+  (`ai/planner/conversation_context.py`) — a bounded FIFO of
+  `(question, sql, tables_used, result_summary)` tuples, rendered as a
+  compact text block for follow-up prompts.
+- **Insight generation can't invent numbers by construction**, not by
+  hoping the model behaves: `ai/insights/insight_generator.py` builds a
+  FACTS list from real `RankingResult`/`TrendResult`/etc. objects first,
+  and the system prompt instructs the model to narrate only those
+  numbers — independently testable and inspectable in the app's
+  transparency panel.
+- **No mock functionality anywhere.** Every page in the app calls the
+  real pipeline against the real database.
+- **Shared rendering, not duplicated per page.**
+  `app/components/result_display.py` renders an analysis result
+  identically whether it's a live answer or a replayed one from history —
+  one code path, so views can't silently drift apart.
+
+## Dataset & database
+
+Uses **Northwind**, a classic relational business/trading dataset:
+customers, orders, order line items, products, categories, employees,
+suppliers, shippers, and sales regions/territories — a real schema with
+real foreign-key-enforced relational integrity.
 
 - **Source:** [github.com/pthom/northwind_psql](https://github.com/pthom/northwind_psql)
   (public-domain PostgreSQL port of Microsoft's Northwind sample database)
 - **Size:** 830 orders · 2,155 order line items · 91 customers · 77 products
   · 8 categories · 9 employees · 29 suppliers · 6 shippers
-- **Date range:** 1996-07-04 to 1998-05-06 (fixed historical range — the
-  AI layer in Phase 2 will anchor relative terms like "last quarter"
-  to this range's max date, not to today's date)
-- **Not committed to git.** The raw SQL dump is fetched at setup time by
-  `scripts/setup_db.sh` (see [Setup](#setup)) so the repo stays small and
-  the data is always sourced fresh from the origin.
+- **Date range:** 1996-07-04 to 1998-05-06 (fixed historical range — SQL
+  generation anchors relative terms like "last quarter" to this range's
+  max date, not to today's real calendar date)
+- **Not committed to git.** The raw SQL dump is fetched at setup time
+  (see [Setup](#setup)) so the repo stays small.
 
-## Database
-
-PostgreSQL 16. Beyond the stock Northwind schema, Phase 1 adds:
+PostgreSQL 16. Beyond the stock Northwind schema, DataPilot adds:
 
 - **Indexes** on every FK/filter column that didn't already have one
   (`database/schema/02_indexes.sql`)
 - **Three analytical views** (`database/schema/03_views.sql`) that
-  pre-join and pre-compute the recurring business metric so generated SQL
-  in later phases stays simple and correct:
+  pre-join and pre-compute the recurring business metric, so generated
+  SQL stays simple and correct instead of hallucinating multi-table joins:
   - `v_order_line_items` — one row per order line, revenue pre-computed
     as `unit_price * quantity * (1 - discount)`, with customer/product/
     category/employee/shipper/date-part columns already joined in
@@ -107,7 +214,7 @@ PostgreSQL 16. Beyond the stock Northwind schema, Phase 1 adds:
   application code:
   - `datapilot_app` — owner role, used only by setup/pipeline scripts
   - `datapilot_readonly` — `SELECT`-only, used for every AI-generated
-    query in later phases. Verified by test to actually reject
+    query. Verified by test to actually reject
     `INSERT`/`UPDATE`/`DELETE`/`DROP`, with a 10s statement timeout.
 
 ### Schema (core tables + the analytical views layered on top)
@@ -155,195 +262,50 @@ erDiagram
     }
 ```
 
-`v_order_line_items` / `v_order_summary` / `v_monthly_revenue` (Phase 1's
-analytical views, `database/schema/03_views.sql`) sit on top of this
-schema and are what SQL generation targets for almost all questions —
-see [Metadata layer](#metadata-layer) below for why.
+`v_order_line_items` / `v_order_summary` / `v_monthly_revenue` sit on top
+of this schema and are what SQL generation targets for almost all
+questions — see [Metadata layer](#metadata-layer) below for why.
 
 ## Metadata layer
 
-Raw `information_schema` introspection tells an LLM *what exists* but not
-*what it means*. `ai/schema/business_metadata.py` is a small, hand-curated
+Raw `information_schema` introspection tells an LLM _what exists_ but not
+_what it means_. `ai/schema/business_metadata.py` is a small, hand-curated
 layer of plain-English table descriptions, which columns are metrics vs.
 dimensions, and a question-category → relevant-tables map. This is merged
 with live DB introspection by `ai/schema/metadata_extractor.py` into
-`data/processed/schema_metadata.json` — the artifact Phase 2's schema
-retrieval step will filter down before ever calling an LLM, instead of
-dumping the whole database schema into every prompt.
+`data/processed/schema_metadata.json` — the artifact the schema-retrieval
+step filters down before ever calling an LLM, instead of dumping the
+whole database schema into every prompt.
 
 ## Data quality
 
 `pipelines/data_quality_checks.py` runs a fixed battery of checks (nulls
 on business-critical columns, orphaned foreign keys, duplicate order
 lines, invalid/out-of-order dates, suspicious numeric values) and writes
-`data/processed/data_quality_report.json`. Current results on the loaded
-data:
+`data/processed/data_quality_report.json`, live-viewable and
+recomputable from the app's Data Quality page. Current results on the
+loaded data:
 
-| Check | Result |
-|---|---|
-| Orphaned foreign keys | 0 |
-| Duplicate order lines | 0 |
-| Suspicious values (negative price/qty, discount outside 0–1) | 0 |
-| `orders.ship_region` null | 507 / 830 (61%) |
-| `customers.region` null | 60 / 91 (66%) |
-| `orders.shipped_date` null | 21 / 830 (unshipped orders) |
-| **Composite quality score** | **85 / 100** |
+| Check                                                        | Result                      |
+| ------------------------------------------------------------ | --------------------------- |
+| Orphaned foreign keys                                        | 0                           |
+| Duplicate order lines                                        | 0                           |
+| Suspicious values (negative price/qty, discount outside 0–1) | 0                           |
+| `orders.ship_region` null                                    | 507 / 830 (61%)             |
+| `customers.region` null                                      | 60 / 91 (66%)               |
+| `orders.shipped_date` null                                   | 21 / 830 (unshipped orders) |
+| **Composite quality score**                                  | **85 / 100**                |
 
 The two high-null findings are genuine: Northwind only populates `region`
-for customers/orders in the US. This is exactly the kind of caveat Phase
-3's insight generator will surface automatically (e.g. *"region-level
-comparisons exclude ~61% of orders with no ship_region on file"*) rather
-than silently producing misleading regional breakdowns.
+for customers/orders in the US. The insight generator surfaces this
+automatically (e.g. _"region-level comparisons exclude ~61% of orders
+with no ship_region on file"_) rather than silently producing a
+misleading regional breakdown.
 
-## AI Query Engine (Phase 2)
+## The application
 
-Turns a natural-language question into validated, executed SQL and a
-result — the pipeline from spec section 8:
-
-```
-Question
-  → Query Understanding      (ai/planner/query_understanding.py — LLM)
-  → Schema Retrieval          (ai/schema/metadata_retrieval.py — deterministic keyword scoring)
-  → SQL Generation              (ai/sql/sql_generator.py — LLM)
-  → SQL Validation                (ai/validation/sql_validator.py — deterministic)
-  → Execution                       (database/queries/executor.py — read-only role)
-  → [on failure: SQL Correction → retry, bounded by SQL_MAX_RETRIES]
-  → Result Validation                 (ai/validation/result_validator.py — deterministic)
-```
-
-All orchestrated by `ai/query_engine.py::answer_question()`.
-
-### Design choices worth calling out
-
-- **LLM calls are isolated behind an abstract `LLMClient`** (`ai/llm_client.py`).
-  Every AI module depends on that interface, never on the `anthropic` SDK
-  directly — swapping providers means adding one subclass, not touching
-  the pipeline. `get_llm_client()` reads `LLM_PROVIDER` from `.env` and
-  returns a `NullLLMClient` (fails loudly and clearly on first use) if
-  nothing is configured, so the rest of the app can still start up.
-- **Schema retrieval is deliberately NOT an LLM call.** It's cheap
-  deterministic keyword scoring against the business metadata layer —
-  fast, free, and it keeps the SQL-generation prompt small and focused
-  instead of dumping the whole database schema every time.
-- **SQL validation has zero LLM dependency.** It's pure, fully
-  unit-testable logic (single-statement enforcement via `sqlparse`,
-  forbidden-keyword scanning, unknown-table rejection with CTE-alias
-  awareness, automatic `LIMIT` injection) that can't be talked out of
-  rejecting something by clever prompting. It's a second, independent
-  safety layer on top of the read-only DB role from Phase 1.
-- **Retry is bounded and error-driven**, not a blind re-ask: a failed
-  attempt (validation OR execution) feeds its specific error message
-  back into a correction prompt (`ai/sql/sql_generator.py::correct_sql`).
-  Capped by `SQL_MAX_RETRIES` (default 2 → 3 total attempts).
-- **Conversation context is structured, not raw chat history**
-  (`ai/planner/conversation_context.py`) — a bounded FIFO of
-  `(question, sql, tables_used, result_summary)` tuples, rendered as a
-  compact text block for follow-up prompts.
-
-### Testing strategy (important — read this if the numbers below surprise you)
-
-Real LLM inference quality can't be unit-tested deterministically without
-burning API calls against non-deterministic output. So the 95 tests in
-`tests/` split responsibility deliberately:
-
-- **Deterministic components** (validation, schema retrieval, result
-  checks, conversation context) are tested directly against real inputs/outputs.
-- **LLM-dependent components** (query understanding, SQL generation,
-  correction, and the full orchestrator) are tested with a scripted
-  `tests/fakes.py::FakeLLMClient` that returns exact, controlled responses
-  — this proves prompt construction, JSON parsing, the retry loop, and
-  every safety layer work correctly together, running against the REAL
-  Postgres database. What it can't prove is real model output quality.
-- **`scripts/smoke_test_llm.py`** is the complement: it makes real calls
-  to your configured provider so you can confirm actual NL→SQL quality.
-  Not part of the automated suite (costs real API credits). The
-  `AnthropicLLMClient` itself was verified to reach the real Anthropic API
-  end-to-end (confirmed via a live 401-on-invalid-key round trip) — you
-  just need a valid key to see real answers.
-
-Run it after adding your key to `.env`:
-
-```bash
-python scripts/smoke_test_llm.py
-# or a specific question:
-python scripts/smoke_test_llm.py "Which employees have the highest sales?"
-```
-
-### Multiple LLM providers
-
-`ai/llm_client.py` supports Anthropic, Gemini, and OpenAI out of the box.
-Switch providers by changing two lines in `.env` — no code changes:
-
-```bash
-LLM_PROVIDER=gemini        # or "anthropic" / "openai"
-GEMINI_API_KEY=your-key-here
-```
-
-## Analytics & Insight Engine (Phase 3)
-
-This is what makes DataPilot "an AI data analyst" rather than "a chatbot
-that generates SQL" (spec section 1). `analytics/analysis_engine.py::analyze_question()`
-wraps Phase 2's single-query pipeline with everything that turns a raw
-result into an actual analysis:
-
-```
-Question
-  → (multi-step decomposition, if needed: ai/planner/multi_step.py)
-  → query engine (Phase 2: understanding → SQL → validation → execution)
-  → statistical/trend processing  (analytics/statistics, analytics/trends)
-  → chart selection                 (analytics/visualization/chart_selector.py)
-  → data-quality-aware caveats        (ai/insights/data_quality_notes.py)
-  → insight generation, grounded in the above (ai/insights/insight_generator.py)
-```
-
-### Modules
-
-- **`analytics/statistics/descriptive.py`** — pure pandas/numpy: descriptive
-  stats (mean/median/std/percentiles), ranking with % contribution
-  (`rank_and_contribute` — the exact computation behind "Product A
-  contributed 18.4% of total revenue"), and correlation.
-- **`analytics/trends/trend_analysis.py`** — period-over-period change,
-  trend direction via linear regression slope (not just first-vs-last,
-  which is noisy), moving averages, year-over-year comparison.
-- **`analytics/visualization/chart_selector.py`** — picks a chart type from
-  the SHAPE of the result (time series → line, category comparison → bar,
-  ranking → horizontal bar, single numeric column + many rows →
-  histogram, two numeric columns → scatter, single value → KPI card),
-  never decoratively.
-- **`analytics/visualization/chart_builder.py`** — turns a `ChartSpec` into
-  an actual Plotly `go.Figure`, ready for `st.plotly_chart()` in Phase 4.
-- **`ai/insights/insight_generator.py`** — LLM-based, but numbers are
-  computed FIRST by the modules above and handed to the LLM as a FACTS
-  list it may narrate but not alter or invent. This is enforced by
-  construction (the fact list is built in pure Python, independently
-  testable) rather than by hoping the model behaves.
-- **`ai/insights/data_quality_notes.py`** — cross-references the Phase 1
-  data-quality report against the columns actually used in a query, and
-  detects when the most recent period in a trend is a partial period
-  (the dataset ends mid-month) — both surfaced as caveats attached to
-  the answer, e.g. *"ship_region is missing for 61% of rows — results
-  grouped by this field may under-represent affected rows."*
-- **`ai/planner/multi_step.py`** — for questions needing more than one
-  query (*"Which regions declined, and which categories drove it?"*),
-  decomposes into self-contained sub-questions, each run through the
-  normal single-query pipeline and combined for a synthesized answer.
-
-### Testing strategy
-
-Same split as Phase 2: deterministic components (statistics, trends,
-chart selection, data-quality caveats) are tested directly against real
-computed output; LLM-dependent components (insight generation, multi-step
-planning, and the full `analyze_question()` orchestrator) are tested with
-the scripted `FakeLLMClient` against the REAL Postgres database — 65 new
-tests specifically verify that every number an insight bullet is allowed
-to mention actually came from a `RankingResult`/`TrendResult`/etc., not
-from the question text or the model's imagination.
-
-## Application (Phase 4)
-
-A Streamlit app connecting every prior phase into a usable product. Run
-with `streamlit run app/Home.py`. Pages (Streamlit auto-generates the
-sidebar nav from `app/pages/`):
+A Streamlit app connecting every layer into a usable product. Pages
+(Streamlit auto-generates the sidebar nav from `app/pages/`):
 
 - **Overview** (`app/Home.py`) — DB connectivity status, dataset stats,
   clickable quick-start questions, recent analyses, full table/view list.
@@ -351,103 +313,92 @@ sidebar nav from `app/pages/`):
   answer shows the top insight inline, with chart + full insights +
   data-quality warnings + a collapsed "How this was answered" panel
   below. Follow-up questions work naturally — conversation context
-  persists across turns via `ConversationContext` in `st.session_state`.
+  persists across turns.
 - **🔍 Explore Data** — browse any table/view's schema, foreign keys, a
   live row preview, and quick descriptive stats on any numeric column.
 - **🕘 Query History** — every analysis run this session, inspectable and
   re-runnable.
-- **✅ Data Quality** — the Phase 1 report, live and recomputable from the UI.
+- **✅ Data Quality** — the report above, live and recomputable from the UI.
 - **🛠️ AI / Query Details** — full transparency deep-dive for any past
   analysis: extracted intent (JSON), tables considered, every SQL
   generation attempt (including failed/corrected ones), and the exact
   FACTS list handed to the insight-generation LLM.
 
-### Design choices worth calling out
+Graceful failure handling throughout: `app/components/errors.py`'s
+`friendly_errors` context manager wraps every DB-dependent page — the
+real exception is logged for the operator, the user sees a short,
+non-technical message instead of a raw traceback. Schema metadata is
+cached (`st.cache_data`) so it isn't re-read/re-extracted on every
+Streamlit rerun.
 
-- **No mock functionality.** Every page calls the real Phase 1–3
-  pipeline against the real database — Explore Data's previews, Data
-  Quality's report, and Ask Data's answers are all live.
-- **Shared rendering, not duplicated per page.**
-  `app/components/result_display.py` renders an `AnalysisResponse`
-  identically whether it's a live answer (Ask Data) or a replayed one
-  (Query History, AI Query Details) — one code path, so the two views
-  can't silently drift apart.
-- **LLM client lives in `st.session_state`**, created once via
-  `ai.llm_client.get_llm_client()` and reused across reruns/pages —
-  Streamlit reruns the whole script on every interaction, so anything
-  that shouldn't be recreated each time has to be session-scoped.
+## Tech stack
 
-### Testing strategy
-
-Same LLM-isolation pattern as Phases 2–3, extended to the UI layer using
-`streamlit.testing.v1.AppTest`: each page's script is actually *run* (not
-just imported), with a `FakeLLMClient` pre-seeded into `session_state`
-for pages that need one. This caught a real bug during development (the
-AI/Query Details page reading `resp.intent` instead of
-`resp.query_response.intent`) that an import-only smoke test would have
-missed. 19 new tests cover all 6 pages, including the empty-state,
-seeded-history, multi-step, and query-failure paths. The app was also
-manually verified to actually start and serve HTTP 200 via
-`streamlit run`.
+| Layer         | Technology                                                                 |
+| ------------- | -------------------------------------------------------------------------- |
+| Database      | PostgreSQL 16, SQLAlchemy, psycopg2                                        |
+| AI            | Anthropic / Google Gemini / OpenAI (pluggable)                             |
+| Analytics     | pandas, NumPy, SciPy, scikit-learn                                         |
+| Visualization | Plotly, Streamlit                                                          |
+| Validation    | sqlparse (SQL safety), pure Python (result checks)                         |
+| Testing       | pytest, `streamlit.testing.v1.AppTest`                                     |
+| Deployment    | Docker + Docker Compose, Streamlit Community Cloud, Neon (hosted Postgres) |
 
 ## Project structure
 
 ```
 DataPilot/
 ├── app/
-│   ├── Home.py                # ✅ entrypoint / Overview page (Phase 4)
-│   ├── pages/                   # ✅ Ask Data, Explore Data, Query History, Data Quality, AI/Query Details
-│   ├── components/                # ✅ state.py (session state), result_display.py (shared rendering)
-│   └── ui/                          # ✅ theme.py (page config)
+│   ├── Home.py              # Entrypoint / Overview page
+│   ├── pages/                 # Ask Data, Explore Data, Query History, Data Quality, AI/Query Details
+│   ├── components/              # state.py (session state), result_display.py, errors.py
+│   └── ui/                        # theme.py (page config)
 ├── ai/
-│   ├── llm_client.py         # ✅ provider-agnostic LLM abstraction (Anthropic/Gemini/OpenAI)
-│   ├── query_engine.py         # ✅ single-query pipeline orchestrator (Phase 2)
-│   ├── schema/                   # ✅ business metadata, extractor, retrieval (Phase 1-2)
-│   ├── planner/                    # ✅ query understanding, conversation context, multi-step (Phase 2-3)
-│   ├── sql/                          # ✅ SQL generation + correction (Phase 2)
-│   ├── validation/                     # ✅ SQL + result validation (Phase 2)
-│   ├── insights/                         # ✅ insight generation + data-quality caveats (Phase 3)
+│   ├── llm_client.py         # Provider-agnostic LLM abstraction + retry logic
+│   ├── query_engine.py         # Single-query pipeline orchestrator
+│   ├── schema/                   # Business metadata, extractor, retrieval
+│   ├── planner/                    # Query understanding, conversation context, multi-step
+│   ├── sql/                          # SQL generation + correction
+│   ├── validation/                     # SQL + result validation
+│   └── insights/                         # Insight generation + data-quality caveats
 ├── analytics/
-│   ├── analysis_engine.py    # ✅ Phase 3 top-level orchestrator
-│   ├── statistics/             # ✅ descriptive stats, ranking, correlation
-│   ├── trends/                   # ✅ period-over-period, YoY, moving average
-│   └── visualization/              # ✅ chart type selection + Plotly figure building
+│   ├── analysis_engine.py    # Top-level orchestrator
+│   ├── statistics/             # Descriptive stats, ranking, correlation
+│   ├── trends/                   # Period-over-period, YoY, moving average
+│   └── visualization/              # Chart type selection + Plotly figure building
 ├── database/
-│   ├── connection/           # ✅ engine.py — app + read-only engines
-│   ├── queries/                # ✅ executor.py — safe, capped query execution
-│   └── schema/                   # ✅ indexes, views, readonly-role SQL
+│   ├── connection/            # engine.py — app + read-only engines
+│   ├── queries/                 # executor.py — safe, capped query execution
+│   └── schema/                    # Indexes, views, readonly-role SQL
 ├── data/
-│   ├── raw/                    # fetched at setup time, gitignored
-│   └── processed/                 # generated metadata + data-quality JSON, gitignored
-├── pipelines/                # ✅ data_quality_checks.py, run_phase1_pipeline.py
-├── tests/                    # ✅ 194 tests, all passing
-├── config/                   # ✅ settings.py, logging_config.py
-├── scripts/                  # ✅ setup_db.sh, smoke_test_llm.py
-├── docker/                   # ✅ postgres.Dockerfile, readonly-role init script (Phase 5)
-├── Dockerfile                # ✅ app image (Phase 5)
-├── docker-compose.yml        # ✅ db + app orchestration (Phase 5)
+│   ├── raw/                     # Fetched at setup time, gitignored
+│   └── processed/                  # Generated metadata + data-quality JSON, gitignored
+├── pipelines/                 # data_quality_checks.py, run_phase1_pipeline.py
+├── tests/                     # 211 tests, all passing
+├── config/                    # settings.py, logging_config.py
+├── scripts/                   # setup_db.sh, smoke_test_llm.py
+├── docker/                    # postgres.Dockerfile, readonly-role init script
+├── Dockerfile                  # App image
+├── docker-compose.yml          # db + app orchestration
 ├── .dockerignore
 ├── .env.example
 ├── requirements.txt
 └── README.md
 ```
 
-
 ## Sample analytical questions
 
-Things to try on the Ask Data page (all verified against the real
-dataset while building Phase 3):
+Things to try on the Ask Data page:
 
 - "What were the top 5 products by revenue?"
 - "Which category had the highest revenue?"
 - "What is the average order value?"
 - "Show me the monthly revenue trend"
 - "Which employees have the highest sales?"
-- "What is revenue by customer country?" *(triggers a data-quality
+- "What is revenue by customer country?" _(triggers a data-quality
   caveat — country is populated, but `region` is mostly null for
-  non-US customers)*
+  non-US customers)_
 - "Which regions had declining revenue, and which categories drove it?"
-  *(multi-step: decomposes into sub-questions automatically)*
+  _(multi-step: decomposes into sub-questions automatically)_
 - Follow-ups work conversationally: ask the above, then "Compare that
   with the previous quarter" or "Break that down by category."
 
@@ -456,13 +407,12 @@ dataset while building Phase 3):
 - **No secrets in code or git.** All credentials come from environment
   variables (`.env`, gitignored; `.env.example` ships with blanks).
   `.dockerignore` explicitly excludes `.env` from the image — the
-  containerized app reads config from real container env vars set in
-  `docker-compose.yml`, never from a baked-in file.
+  containerized app reads config from real container env vars, never
+  from a baked-in file.
 - **Read-only enforcement is physical, not just conventional.** The
   `datapilot_readonly` Postgres role cannot execute
   `INSERT`/`UPDATE`/`DELETE`/`DROP`/etc. regardless of what SQL reaches
-  it — verified by test (`tests/test_db_connection.py`), not just
-  assumed.
+  it — verified by test, not just assumed.
 - **A second, independent layer** (`ai/validation/sql_validator.py`)
   rejects unsafe SQL before execution: single-statement enforcement,
   forbidden-keyword scanning, unknown-table rejection. Zero LLM
@@ -472,35 +422,117 @@ dataset while building Phase 3):
   automatic `LIMIT` injection plus truncation flagged in the response.
 - **Errors are sanitized before reaching the user.** Streamlit's default
   behavior of showing a full traceback on an uncaught exception is
-  overridden by `app/components/errors.py::friendly_errors` on every
-  DB-dependent page — the real exception is logged for the operator, the
-  user sees a short, non-technical message.
+  overridden on every DB-dependent page — the real exception is logged
+  for the operator, the user sees a short, non-technical message.
+- **DB credentials are percent-encoded** before being embedded in the
+  connection string, so a password containing a reserved character (`@`,
+  `:`, `/`) can't be misparsed as part of the hostname.
 - **The Explore Data page's only free-form-looking SQL interpolation**
   (`SELECT * FROM {table_name}`) uses a `table_name` sourced exclusively
-  from a `st.selectbox` populated from the known schema object list —
-  never from free text — so it isn't user-controlled input.
+  from a dropdown populated from the known schema object list — never
+  from free text — so it isn't user-controlled input.
 
 ## Known limitations
 
-- **The dataset is historical** (1996–1998, fixed). SQL generation is
-  instructed to anchor relative time phrases ("last quarter") to the
-  data's own max date, not the real calendar date — but this is a
-  deliberate demo-dataset constraint, not something a production
-  deployment against live data would need.
-- **Query History and Ask Data's conversation are session-scoped**
-  (`st.session_state`), not persisted to a database — they reset on
-  browser refresh / server restart. A real multi-user deployment would
-  want these in a table.
+- **The dataset is historical** (1996–1998, fixed). This is a deliberate
+  demo-dataset constraint, not something a production deployment against
+  live data would need.
+- **Query History and Ask Data's conversation are session-scoped**, not
+  persisted to a database — they reset on browser refresh / server
+  restart. A real multi-user deployment would want these in a table.
 - **No authentication/authorization layer.** DataPilot assumes a single
   trusted user per session; adding login would be a natural next step
   before any multi-tenant deployment.
 - **LLM output quality depends on your chosen provider/model.** The
-  automated test suite verifies the *pipeline* (validation, retry,
-  execution, safety) deterministically via a scripted fake client —
-  actual natural-language-to-SQL quality should be spot-checked with
-  `scripts/smoke_test_llm.py` against your real provider.
+  automated test suite verifies the _pipeline_ deterministically via a
+  scripted fake client — actual natural-language-to-SQL quality should
+  be spot-checked with `scripts/smoke_test_llm.py` against your real
+  provider.
 
-## Docker
+## Testing
+
+211 automated tests, all passing. Real LLM inference can't be tested
+deterministically without burning API calls against non-deterministic
+output, so responsibility is split deliberately:
+
+- **Deterministic components** (SQL validation, schema retrieval,
+  statistics, trend analysis, chart selection, result/data-quality
+  checks) are tested directly against real inputs and outputs.
+- **LLM-dependent components** (query understanding, SQL generation and
+  correction, insight generation, multi-step planning, and the full
+  orchestrators) are tested with a scripted `FakeLLMClient`
+  (`tests/fakes.py`) that returns exact, controlled responses — proving
+  prompt construction, JSON parsing, the retry loop, and every safety
+  layer work correctly together, running against the **real** Postgres
+  database. What this can't prove is real model output quality.
+- **`streamlit.testing.v1.AppTest`** actually _runs_ every app page (not
+  just imports it), with a `FakeLLMClient` seeded into session state.
+  This caught a real bug during development (a page reading the wrong
+  attribute path) that an import-only smoke test would have missed.
+- **`scripts/smoke_test_llm.py`** is the complement to all of the above:
+  it makes real calls to your configured provider so you can confirm
+  actual NL→SQL quality end to end. Not part of the automated suite
+  (costs real API credits).
+
+```bash
+pytest -v                              # expect: 211 passed
+python scripts/smoke_test_llm.py       # live, requires a real API key
+```
+
+## Setup
+
+Three ways to run DataPilot: **native** (Python + a locally installed
+Postgres), **Docker** (simplest if you already have Docker), or use the
+[live deployed instance](https://datapilot-project.streamlit.app/) directly.
+
+### Native
+
+Requirements: Linux/macOS with `sudo`/root, Python 3.10+, internet access
+to GitHub (to fetch the dataset) and the Ubuntu package mirrors (to
+install PostgreSQL if it isn't already installed).
+
+```bash
+# 1. Clone and enter the project
+git clone https://github.com/Lakshay1905/DataPilot.git && cd DataPilot
+
+# 2. Python dependencies
+pip install -r requirements.txt
+
+# 3. Environment file
+cp .env.example .env
+# Defaults already match what setup_db.sh creates, so no edits are
+# required to run locally. Edit later to set a real LLM API key
+# (ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY — matching
+# whichever LLM_PROVIDER you set).
+
+# 4. Provision the database (installs PostgreSQL if missing, creates
+#    roles + database, downloads Northwind, loads it, applies indexes/
+#    views/grants). Safe to re-run.
+chmod +x scripts/setup_db.sh
+sudo ./scripts/setup_db.sh
+#   To wipe and reload from scratch: RESET_DB=1 sudo ./scripts/setup_db.sh
+#   If port 5432 is already in use by another local Postgres/Docker
+#   instance, run Postgres on a different port instead and set DB_PORT
+#   in .env to match before running this script.
+
+# 5. Run the data-foundation pipeline (connectivity check → metadata
+#    extraction → data quality report)
+python -m pipelines.run_phase1_pipeline
+
+# 6. Run tests
+pytest -v
+
+# 7. (Optional, requires a real LLM API key) Try the full analysis engine live:
+python scripts/smoke_test_llm.py
+
+# 8. Launch the app
+streamlit run app/Home.py
+```
+
+Expected result: `211 passed`, two new files under `data/processed/`,
+and the app opening at http://localhost:8501.
+
+### Docker
 
 ```bash
 cp .env.example .env
@@ -517,84 +549,50 @@ Then open **http://localhost:8501**.
 - The `db` service exposes Postgres on **host port 5433** (not 5432) —
   chosen specifically to avoid colliding with a Postgres you might
   already be running natively or via another project's container. Only
-  matters if you connect to the DB directly from your host (e.g.
-  `psql -h localhost -p 5433 ...`); the `app` container always reaches
-  it internally at `db:5432` regardless.
-- Data persists in two named Docker volumes (`datapilot_pgdata`,
-  `datapilot_processed_data`) across `docker compose down` / `up`. Use
-  `docker compose down -v` to wipe everything and start fresh.
-- To rebuild from scratch: `docker compose down -v && docker compose up --build`.
+  matters if you connect to the DB directly from your host; the `app`
+  container always reaches it internally at `db:5432` regardless.
+- Data persists in two named Docker volumes across `docker compose down`
+  / `up`. Use `docker compose down -v` to wipe everything and start fresh.
+- Day-to-day: `docker compose up -d` to start in the background,
+  `docker compose down` to stop (keeps data), `docker compose ps` to
+  check status.
 
-> **Note:** the Docker setup was built and reviewed carefully (Dockerfile
-> and docker-compose.yml syntax validated, and it reuses the exact same
-> SQL scripts already verified working in the native `scripts/setup_db.sh`
-> path), but this sandbox has no Docker daemon available to run an actual
-> end-to-end build. Please verify `docker compose up --build` on your
-> machine and let me know if anything needs adjusting.
+### Cloud deployment (how the live demo is hosted)
 
-## Setup
+- **Database:** [Neon](https://neon.tech) (managed, serverless Postgres,
+  free tier) — loaded the same way as native setup, just against a
+  remote host with `DB_SSLMODE=require`.
+- **App:** [Streamlit Community Cloud](https://share.streamlit.io),
+  connected directly to this GitHub repo, main file `app/Home.py`.
+  Secrets (DB credentials + LLM API key) are set via Streamlit Cloud's
+  Secrets manager, which exposes them as real environment variables —
+  `config/settings.py`'s `os.getenv()`-based config works unmodified.
 
-Two ways to run DataPilot: **native** (Python + a locally installed
-Postgres) or **Docker** (see [Docker](#docker) above — simplest if you
-already have Docker installed). Native instructions below.
+## Development journey
 
-Requirements: Linux/macOS with `sudo`/root, Python 3.10+, internet access
-to GitHub (to fetch the dataset) and the Ubuntu package mirrors (to
-install PostgreSQL if it isn't already installed).
+Built in five phases, each with its own working, tested end state before
+moving to the next:
 
-```bash
-# 1. Clone and enter the project
-git clone <your-fork-url> DataPilot && cd DataPilot
+1. **Data foundation** — dataset selection, PostgreSQL schema, indexes,
+   analytical views, read-only role, metadata extraction, data-quality
+   pipeline.
+2. **AI query engine** — natural-language understanding, schema
+   retrieval, SQL generation, SQL validation, execution with
+   error-driven retry, conversational context.
+3. **Analytics & insight engine** — descriptive statistics, trend
+   analysis, automatic chart selection, grounded insight generation,
+   data-quality-aware caveats, multi-step question decomposition.
+4. **Application** — the Streamlit app: Overview, Ask Data, Explore
+   Data, Query History, Data Quality, and AI/Query Details pages.
+5. **Finalization & deployment** — error handling, performance
+   (caching), security review, Docker + Docker Compose, and shipping the
+   live deployment above (including fixing two real bugs surfaced only
+   by deploying: an unescaped `@` in a DB password breaking connection-
+   string parsing, and adding retry/backoff for transient LLM provider
+   errors like rate limits).
 
-# 2. Python dependencies
-pip install -r requirements.txt
-
-# 3. Environment file
-cp .env.example .env
-# Defaults in .env.example already match what setup_db.sh creates,
-# so no edits are required to run locally. Edit later to set a real
-# LLM API key (ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY —
-# matching whichever LLM_PROVIDER you set), and to change DB passwords
-# for any non-local deployment.
-
-# 4. Provision the database (installs PostgreSQL if missing, creates
-#    roles + database, downloads Northwind, loads it, applies indexes/
-#    views/grants). Safe to re-run.
-chmod +x scripts/setup_db.sh
-sudo ./scripts/setup_db.sh
-#   To wipe and reload from scratch: RESET_DB=1 sudo ./scripts/setup_db.sh
-#   If port 5432 is already in use by another local Postgres/Docker
-#   instance (a real conflict hit while building this project — see
-#   Known limitations), run Postgres on a different port instead and
-#   set DB_PORT in .env to match before running this script.
-
-# 5. Run the Phase 1 pipeline (connectivity check → metadata extraction
-#    → data quality report)
-python -m pipelines.run_phase1_pipeline
-
-# 6. Run tests
-pytest -v
-
-# 7. (Optional, requires a real LLM API key) Try the full analysis engine live:
-#    set LLM_PROVIDER + the matching *_API_KEY in .env, then:
-python scripts/smoke_test_llm.py
-
-# 8. Launch the app
-streamlit run app/Home.py
-```
-
-Expected result: `194 passed`, and two new files under `data/processed/`:
-`schema_metadata.json` and `data_quality_report.json`. Step 8 opens the
-app at http://localhost:8501 — start on Ask Data and try one of the
-quick-start questions from the Overview page.
-
-## Roadmap
-
-- **Phase 1 — Data Foundation** ✅
-- **Phase 2 — AI Query Engine** ✅
-- **Phase 3 — Analytics & Insight Engine** ✅
-- **Phase 4 — Application** ✅
-- **Phase 5 — Finalization** ✅ *(this README)* — error handling
-  (`app/components/errors.py`), performance (`st.cache_data` on schema
-  metadata), security review, Docker + docker-compose, architecture/
-  database diagrams, sample questions, known limitations, 194 passing tests
+Along the way, the automated test suite caught several real bugs before
+they reached production — plural-keyword matching in schema retrieval,
+CTE aliases misflagged as unknown tables by the SQL validator, a UI page
+reading the wrong response attribute — each now permanently
+regression-tested.
