@@ -12,6 +12,7 @@ quality of real model-generated SQL, which requires a live API key
 import json
 
 from ai.query_engine import answer_question
+from ai.llm_client import LLMError
 from ai.planner.conversation_context import ConversationContext
 from tests.fakes import FakeLLMClient, AlwaysFailsLLMClient
 
@@ -84,6 +85,29 @@ def test_llm_failure_during_generation_handled_gracefully():
     llm = AlwaysFailsLLMClient()
     resp = answer_question("any question", llm)
     assert resp.success is False
+    # The error message should be the LLMError's own text, not re-wrapped
+    # with a duplicate "LLM call failed:" prefix (a real bug this
+    # regression-tests: query_engine.py used to add its own "LLM call
+    # failed:" on top of the provider client's own "LLM call failed:
+    # ...", producing a confusing doubled message).
+    assert "LLM call failed: LLM call failed" not in (resp.error or "")
+
+
+def test_llm_failure_error_message_not_double_prefixed():
+    """Real provider clients (ai/llm_client.py's Anthropic/Gemini/OpenAI
+    implementations) raise LLMError with their own "LLM call failed: ..."
+    prefix already applied. This reproduces that exact shape via a fake
+    client and confirms query_engine.py doesn't add a second prefix on
+    top of it — the bug hit during deployment (a real Gemini 503 came
+    through as "LLM call failed: LLM call failed: 503 UNAVAILABLE...")."""
+    class RealisticFailureLLMClient(FakeLLMClient):
+        def complete(self, system: str, user_message: str):
+            raise LLMError("LLM call failed: 503 UNAVAILABLE: high demand")
+
+    resp = answer_question("any question", RealisticFailureLLMClient())
+    assert resp.success is False
+    assert resp.error == "LLM call failed: 503 UNAVAILABLE: high demand"
+    assert resp.error.count("LLM call failed:") == 1
     assert "LLM call failed" in resp.error
 
 

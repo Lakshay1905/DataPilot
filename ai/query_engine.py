@@ -107,8 +107,11 @@ def answer_question(question: str, llm: LLMClient,
                 generated = correct_sql(question, schema, last_sql, last_error, llm, attempt_num)
         except LLMError as exc:
             log.error("SQL generation failed on attempt %d: %s", attempt_num, exc)
+            # str(exc) already reads as "LLM call failed: ..." (see
+            # ai/llm_client.py) — don't re-prefix it here, or the user sees
+            # a confusing "LLM call failed: LLM call failed: ..." message.
             final_response = _failure_response(question, intent, schema, attempts, start,
-                                                error=f"LLM call failed: {exc}")
+                                                error=str(exc))
             break
 
         record = SQLAttempt(attempt_number=attempt_num, sql=generated.sql,

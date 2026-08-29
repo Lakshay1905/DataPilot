@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote_plus
 
 from dotenv import load_dotenv
 
@@ -46,7 +47,15 @@ class DBConfig:
     def dsn(self, readonly: bool = True) -> str:
         user = self.readonly_user if readonly else self.app_user
         pwd = self.readonly_password if readonly else self.app_password
-        return f"postgresql+psycopg2://{user}:{pwd}@{self.host}:{self.port}/{self.name}?sslmode={self.sslmode}"
+        # Usernames/passwords must be percent-encoded before being embedded
+        # in a connection URL — an unescaped reserved character (most
+        # commonly '@', but also ':', '/', '%', '?', '#') otherwise gets
+        # misparsed as a URL delimiter (e.g. splitting the host at the
+        # wrong '@'), producing a confusing "could not translate host
+        # name" error that looks like a DNS problem but is actually this.
+        user_enc = quote_plus(user)
+        pwd_enc = quote_plus(pwd)
+        return f"postgresql+psycopg2://{user_enc}:{pwd_enc}@{self.host}:{self.port}/{self.name}?sslmode={self.sslmode}"
 
 
 @dataclass(frozen=True)

@@ -25,13 +25,61 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Callable, TypeVar
 
 from config.settings import LLM
 from config.logging_config import get_logger
 
 log = get_logger(__name__)
+
+_T = TypeVar("_T")
+
+# Substrings (checked case-insensitively against the exception message)
+# that indicate a TRANSIENT failure worth retrying — provider overload,
+# rate limiting, or a network blip — as opposed to something retrying
+# won't fix (bad API key, malformed request, etc).
+_TRANSIENT_ERROR_HINTS = (
+    "503", "unavailable", "overloaded", "high demand",
+    "429", "rate limit", "rate_limit", "too many requests",
+    "500", "502", "504", "internal server error", "bad gateway",
+    "gateway timeout", "service unavailable",
+    "timeout", "timed out", "connection reset", "connection aborted",
+)
+
+
+def _is_transient(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(hint in text for hint in _TRANSIENT_ERROR_HINTS)
+
+
+def _call_with_retries(make_request: Callable[[], _T], *,
+                        max_retries: int = 2, base_delay: float = 1.0) -> _T:
+    """Retries `make_request()` on transient-looking failures (provider
+    overload, rate limits, 5xx, timeouts) with short exponential backoff
+    (1s, 2s by default). Non-transient failures (bad auth, malformed
+    request) raise immediately on the first attempt — retrying those
+    wastes time and just delays a fix the user actually needs to make.
+
+    This is a separate concern from ai/query_engine.py's SQL-correction
+    retry loop: that retries with a DIFFERENT prompt after a bad query;
+    this retries the SAME request after a flaky provider response.
+    """
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return make_request()
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if not _is_transient(exc) or attempt == max_retries:
+                raise
+            delay = base_delay * (2 ** attempt)
+            log.warning("Transient LLM error (attempt %d/%d), retrying in %.1fs: %s",
+                        attempt + 1, max_retries + 1, delay, exc)
+            time.sleep(delay)
+    raise last_exc  # pragma: no cover — unreachable, loop always returns or raises
 
 
 class LLMError(RuntimeError):
@@ -94,7 +142,7 @@ class AnthropicLLMClient(LLMClient):
 
     def complete(self, system: str, user_message: str) -> LLMResponse:
         try:
-            resp = self._client.messages.create(
+            resp = _call_with_retries(lambda: self._client.messages.create(
                 model=self._model,
                 max_tokens=LLM.max_tokens,
                 system=system,
@@ -103,7 +151,7 @@ class AnthropicLLMClient(LLMClient):
                 # messages.create signature; extra_body passes it through
                 # to the API body directly regardless of SDK version.
                 extra_body={"temperature": LLM.temperature},
-            )
+            ))
         except Exception as exc:  # noqa: BLE001
             log.error("Anthropic API call failed: %s", exc)
             raise LLMError(f"LLM call failed: {exc}") from exc
@@ -136,7 +184,7 @@ class GeminiLLMClient(LLMClient):
         from google.genai import types
 
         try:
-            resp = self._client.models.generate_content(
+            resp = _call_with_retries(lambda: self._client.models.generate_content(
                 model=self._model,
                 contents=user_message,
                 config=types.GenerateContentConfig(
@@ -144,7 +192,7 @@ class GeminiLLMClient(LLMClient):
                     temperature=LLM.temperature,
                     max_output_tokens=LLM.max_tokens,
                 ),
-            )
+            ))
         except Exception as exc:  # noqa: BLE001
             log.error("Gemini API call failed: %s", exc)
             raise LLMError(f"LLM call failed: {exc}") from exc
@@ -176,7 +224,7 @@ class OpenAILLMClient(LLMClient):
 
     def complete(self, system: str, user_message: str) -> LLMResponse:
         try:
-            resp = self._client.chat.completions.create(
+            resp = _call_with_retries(lambda: self._client.chat.completions.create(
                 model=self._model,
                 max_tokens=LLM.max_tokens,
                 temperature=LLM.temperature,
@@ -184,7 +232,7 @@ class OpenAILLMClient(LLMClient):
                     {"role": "system", "content": system},
                     {"role": "user", "content": user_message},
                 ],
-            )
+            ))
         except Exception as exc:  # noqa: BLE001
             log.error("OpenAI API call failed: %s", exc)
             raise LLMError(f"LLM call failed: {exc}") from exc
