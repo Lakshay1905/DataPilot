@@ -26,12 +26,12 @@ openai>=1.50
 sqlparse==0.6.0
 
 # --- Analytics (Phase 3+) ---
-scipy>=1.13
-scikit-learn>=1.5
+scipy==1.17.1
+scikit-learn==1.8.0
 
 # --- Visualization / UI (Phase 4+) ---
-streamlit>=1.38
-plotly>=5.24
+streamlit==1.62.0
+plotly==7.0.0
 
 # --- Backend API (optional, if FastAPI layer is added) ---
 fastapi>=0.115
